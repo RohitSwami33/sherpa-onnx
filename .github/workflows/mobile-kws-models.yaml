@@ -1,11 +1,10 @@
 name: mobile-kws-models
 
 on:
-  push:
-    branches:
-      - asr-mobile
-
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 concurrency:
   group: mobile-kws-models-${{ github.ref }}
@@ -13,7 +12,6 @@ concurrency:
 
 jobs:
   mobile-kws-models:
-    if: github.repository_owner == 'k2-fsa' || github.repository_owner == 'csukuangfj' || github.repository_owner == 'csu-fangjun'
     runs-on: ${{ matrix.os }}
     name: ${{ matrix.index }}/${{ matrix.total }}
     strategy:
@@ -26,6 +24,10 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: 752bf2a5ea01c5d164ecc7c55d9fb39ee6a21788
+          persist-credentials: false
+      - run: test "$(git rev-parse HEAD)" = "752bf2a5ea01c5d164ecc7c55d9fb39ee6a21788"
 
       - name: Update version
         shell: bash
@@ -62,12 +64,53 @@ jobs:
           cd scripts/mobile-asr-models
           ./run.sh
 
-      - name: Release
-        uses: svenstaro/upload-release-action@v2
-        with:
-          file_glob: true
-          file: ./kws/*.tar.bz2
-          overwrite: true
-          repo_name: k2-fsa/sherpa-onnx
-          repo_token: ${{ secrets.UPLOAD_GH_SHERPA_ONNX_TOKEN }}
-          tag: kws-models
+      - name: Compare mobile and standard keyword detections
+        shell: bash
+        run: |
+          mkdir result
+          tar xf kws/*.tar.bz2 -C result
+          mobile=$(basename result/*-mobile)
+          src=${mobile%-mobile}
+          curl -fLSs "https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/$src.tar.bz2" -o standard.tar.bz2
+          tar xf standard.tar.bz2
+          python3 -m pip install "numpy<2" sherpa-onnx==2.0.4 soundfile
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          import numpy as np
+          import sherpa_onnx
+          import soundfile as sf
+
+          def decode(d, name):
+              kw = sherpa_onnx.KeywordSpotter(
+                  tokens=str(d/"tokens.txt"),encoder=str(d/name),
+                  decoder=str(next(d.glob("decoder-epoch-12*64.onnx"))),
+                  joiner=str(next(d.glob("joiner-epoch-12*64.int8.onnx"))),
+                  keywords_file=str(d/"test_wavs/test_keywords.txt"),num_threads=1)
+              result = []
+              for f in [0,1,16000,*sorted((d/"test_wavs").glob("*.wav"))]:
+                  samples,sr = (np.zeros(f,np.float32),16000) if isinstance(f,int) else sf.read(f,dtype="float32")
+                  assert sr == 16000
+                  stream = kw.create_stream()
+                  found = []
+                  n = 0
+                  for i in range(0,len(samples),1280):
+                      stream.accept_waveform(sr,samples[i:i+1280])
+                      while kw.is_ready(stream):
+                          kw.decode_stream(stream)
+                          n += 1
+                          hit = kw.get_result(stream)
+                          if hit:
+                              found.append((n,hit))
+                              kw.reset_stream(stream)
+                  result.append((n,found))
+              return result
+
+          for path in sorted(Path("result").glob("*/encoder*.onnx")):
+              src = Path(path.parent.name.removesuffix("-mobile"))
+              ref = decode(src,path.name)
+              actual = decode(path.parent,path.name)
+              print(path,actual,flush=True)
+              assert ref == actual,ref
+              assert all(not hits for n,hits in actual[:3])
+              assert any(hits for n,hits in actual[3:])
+          PYTHON
